@@ -1,5 +1,18 @@
-// ARJE /get-help triage relay — v1.7.1 (October 6, 2026 — new phone number in templates)
-// Jotform form 261375188338062 → POST /api/triage → Gmail SMTP (arnold@arjebookkeeping.com)
+// ARJE /get-help triage relay — v1.8 (December 7, 2026 — Fillout webhook support)
+// Fillout "Get Bookkeeping Help" form (or the old Jotform form 261375188338062)
+//   → POST /api/triage → Gmail SMTP (arnold@arjebookkeeping.com)
+//
+// v1.8 changes (December 7, 2026 — R-94, Jotform replaced by Fillout):
+//   - The JSON path now recognises Fillout's webhook body:
+//     { formId, formName, submission: { submissionId, questions: [{ name, value, ... }] } }
+//     Each question is matched by its LABEL (lowercased, letters and digits only)
+//     through FILLOUT_QUESTION_KEYS to the alias names FIELD_FALLBACKS already
+//     reads (firstName, businessName, email, ...). Unmatched labels are logged.
+//   - Two aliases added so Fillout can fill them: currentState, businessTypeOther.
+//   - Jotform paths (multipart, urlencoded, flat JSON) are unchanged, so the old
+//     form keeps working until the embed is swapped.
+//   - Triage, templates and the Gmail send are unchanged.
+//   - GET version bumped 1.7.1 → 1.8.0.
 //
 // v1.7 changes (October 6, 2026):
 //   - SendGrid's Email API trial ended October 1, 2026 ("End of Access"), so
@@ -135,8 +148,54 @@ const FIELD_FALLBACKS = {
   service_need:    ['q12_whatYoure', 'q12_whatYouLookingFor', 'serviceNeed'],
   blocker:         ['q8_q8_textarea6', 'q8_blocker', 'blocker'],
   honeypot:        ['website', 'q15_website_url'],
-  current_state:       ['q13_whatsThe'],
-  business_type_other: ['q14_pleaseTell'],
+  current_state:       ['q13_whatsThe', 'currentState'],
+  business_type_other: ['q14_pleaseTell', 'businessTypeOther'],
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Fillout question label → alias name in FIELD_FALLBACKS (v1.8).
+// Keys are the Fillout question labels, lowercased with everything except
+// letters and digits removed, so straight vs curly apostrophes and "#" don't
+// matter. The labels match the Jotform form's labels word for word.
+// ──────────────────────────────────────────────────────────────────────
+const FILLOUT_QUESTION_KEYS = {
+  firstname:                                 'firstName',
+  lastname:                                  'lastName',
+  businessname:                              'businessName',
+  email:                                     'email',
+  phone:                                     'phone',
+  businesstype:                              'businessType',
+  pleasetellusyourbusinesstype:              'businessTypeOther',
+  howmanymonthsbehindareyouonbookkeeping:    'monthsBehind',
+  approximatemonthlytransactions:            'monthlyVolume',
+  whatyourelookingfor:                       'serviceNeed',
+  whatsthe1thingslowingyoudownrightnow:      'blocker',
+  whatsthecurrentstateofyourbooks:           'currentState',
+  website:                                   'website',
+}
+
+function labelKey(label) {
+  return String(label || '').toLowerCase().replace(/[^a-z0-9]/g, '')
+}
+
+// Turns Fillout's questions array into a flat { alias: value } object.
+function fromFilloutQuestions(questions) {
+  const inner = {}
+  const unmapped = []
+
+  for (const q of questions) {
+    if (!q) continue
+    const alias = FILLOUT_QUESTION_KEYS[labelKey(q.name)]
+    if (!alias) {
+      unmapped.push(q.name)
+      continue
+    }
+    const v = q.value
+    if (v === undefined || v === null) continue
+    inner[alias] = Array.isArray(v) ? v.join(', ') : v
+  }
+
+  return { inner, unmapped }
 }
 
 // Sender display names per template (carried over from the v1.6 SendGrid config).
@@ -230,9 +289,22 @@ async function parseJotformBody(req) {
     return { source: inner ? 'multipart+rawRequest' : 'multipart', flat, inner }
   }
 
-  // Path 2: application/json (likely a manual test POST, not Jotform)
+  // Path 2: application/json — Fillout's webhook (v1.8), or a manual test POST
   if (contentType.includes('application/json')) {
     const json = await req.json()
+
+    const questions = (json && json.submission && json.submission.questions) ||
+                      (json && json.questions)
+    if (Array.isArray(questions)) {
+      const { inner, unmapped } = fromFilloutQuestions(questions)
+      inner.submissionID = (json.submission && json.submission.submissionId) || 'unknown'
+      console.log('[get-help-triage] body parse: Fillout webhook, form:',
+        json.formId || 'unknown',
+        '| mapped keys:', Object.keys(inner).join(','),
+        '| unmapped labels:', unmapped.join(' | ') || 'none')
+      return { source: 'fillout', flat: {}, inner }
+    }
+
     console.log('[get-help-triage] body parse: json content-type, keys:',
       Object.keys(json).join(','))
     return { source: 'json', flat: json, inner: json.rawRequest || null }
@@ -586,7 +658,7 @@ export async function GET() {
   return new Response(JSON.stringify({
     ok:        true,
     service:   'ARJE /get-help triage relay',
-    version:   '1.7.1',
+    version:   '1.8.0',
     buckets:   ['hot_cleanup', 'warm_recurring', 'discovery', 'selfserve'],
     timestamp: new Date().toISOString(),
   }), {
